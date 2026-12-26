@@ -1,0 +1,163 @@
+/// Tests for the Linux backend. The parsers take text, and the file-reading
+/// functions run against a fake `/proc` in memory, so all of these run on any OS.
+namespace procnet
+
+const TCP_HEADER: str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"
+
+// ---- /proc/net/tcp parsing
+
+test "decodes /proc/net/tcp addresses" {
+    let .Some(a) = decode_proc_addr("0100007F") else { assert false }
+    assert format_ipv4(a, 0) == "127.0.0.1"
+    let .Some(b) = decode_proc_addr("00000000000000000000000001000000") else { assert false }
+    assert format_ipv6(b, 0) == "::1"
+    let .Some(c) = decode_proc_addr("0000000000000000FFFF00000500000A") else { assert false }
+    assert format_ipv6(c, 0) == "::ffff:10.0.0.5"
+    // Lowercase hex is accepted too.
+    let .Some(d) = decode_proc_addr("0101a8c0") else { assert false }
+    assert format_ipv4(d, 0) == "192.168.1.1"
+}
+
+test "rejects malformed addresses" {
+    assert decode_proc_addr("").is_none()
+    assert decode_proc_addr("XYZ").is_none()
+    assert decode_proc_addr("0100007").is_none()
+    assert decode_proc_addr("0100007G").is_none()
+    assert decode_proc_addr("0000000000000000000000000100000").is_none()
+}
+
+test "parses /proc/net/tcp rows" {
+    let text = "$TCP_HEADER\n   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 31337 1 0000000000000000 100 0 0 10 0\n   1: 0100007F:1F90 0100007F:D431 01 00000000:00000000 00:00000000 00000000     0        0 42 1 0000000000000000 20 4 30 10 -1\n"
+    let rows = parse_proc_net(text)
+    assert rows.len() == 2
+    assert rows[0].ip == "127.0.0.1" && rows[0].port == 8080 && rows[0].status == "LISTEN"
+    assert rows[0].uid == 1000 && rows[0].inode == 31337 && !rows[0].ipv6
+    assert rows[1].status == "ESTABLISHED" && rows[1].uid == 0
+}
+
+test "parses /proc/net/tcp6 rows" {
+    let line = "   0: 00000000000000000000000000000000:0016 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1234 1 0000000000000000 100 0 0 10 0"
+    let .Some(e) = parse_proc_net_line(line) else { assert false }
+    assert e.ipv6 && e.ip == "::" && e.port == 22 && e.status == "LISTEN" && e.inode == 1234
+}
+
+test "maps every Linux TCP state number" {
+    let want = ["NONE", "ESTABLISHED", "SYN_SENT", "SYN_RECV", "FIN_WAIT1", "FIN_WAIT2", "TIME_WAIT", "CLOSE", "CLOSE_WAIT", "LAST_ACK", "LISTEN", "CLOSING", "NEW_SYN_RECV"]
+    for i in 0..want.len() {
+        let st = std.text.fmt_hex_u64_upper(i, 2)
+        let line = "0: 0100007F:0050 00000000:0000 $st 0:0 0:0 0 1000 0 7"
+        let .Some(e) = parse_proc_net_line(line) else { assert false }
+        assert e.status == want[i]
+    }
+    let .Some(e) = parse_proc_net_line("0: 0100007F:0050 00000000:0000 FF 0:0 0:0 0 1000 0 7") else { assert false }
+    assert e.status == "NONE"
+}
+
+test "skips headers, blank and malformed rows" {
+    assert parse_proc_net_line(TCP_HEADER).is_none()
+    assert parse_proc_net_line("").is_none()
+    // Too few fields (truncated read).
+    assert parse_proc_net_line("   0: 0100007F:1F90 00000000:0000 0A").is_none()
+    // Local address without a port.
+    assert parse_proc_net_line("0: 0100007F 00000000:0000 0A 0:0 0:0 0 1000 0 7").is_none()
+    // Bad port, state and uid.
+    assert parse_proc_net_line("0: 0100007F:ZZZZ 00000000:0000 0A 0:0 0:0 0 1000 0 7").is_none()
+    assert parse_proc_net_line("0: 0100007F:0050 00000000:0000 QQ 0:0 0:0 0 1000 0 7").is_none()
+    assert parse_proc_net_line("0: 0100007F:0050 00000000:0000 0A 0:0 0:0 0 nobody 0 7").is_none()
+    let text = "$TCP_HEADER\n\ngarbage line\n   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 5 1\n"
+    assert parse_proc_net(text).len() == 1
+    assert parse_proc_net("").is_empty()
+}
+
+test "accepts tabs between fields" {
+    let .Some(e) = parse_proc_net_line("0:\t0100007F:0050\t00000000:0000\t0A\t0:0\t0:0\t0\t1000\t0\t99") else { assert false }
+    assert e.port == 80 && e.inode == 99
+}
+
+// ---- small helpers
+
+test "reads socket link targets" {
+    assert socket_inode("socket:[31337]") == .Some(31337u64)
+    assert socket_inode("socket:[0]") == .Some(0u64)
+    assert socket_inode("pipe:[5]").is_none()
+    assert socket_inode("/dev/null").is_none()
+    assert socket_inode("socket:[]").is_none()
+    assert socket_inode("socket:[12x]").is_none()
+    assert socket_inode("socket:[42").is_none()
+}
+
+test "reads the real uid from /proc/<pid>/status" {
+    assert status_uid("Name:\tbash\nUid:\t1000\t1001\t1002\t1003\nGid:\t1000\n") == .Some(1000u32)
+    assert status_uid("Uid: 0 0 0 0\n") == .Some(0u32)
+    assert status_uid("Name:\tbash\n").is_none()
+    assert status_uid("Uid:\n").is_none()
+    assert status_uid("Uid:\tnobody\n").is_none()
+    assert status_uid("Uid:\t99999999999\n").is_none()
+}
+
+test "looks up user names in /etc/passwd" {
+    let pw = "root:x:0:0:root:/root:/bin/bash\neri:x:1000:1000::/home/eri:/bin/bash\nshort:x\n# comment\n"
+    assert passwd_name(pw, 0) == .Some("root")
+    assert passwd_name(pw, 1000) == .Some("eri")
+    assert passwd_name(pw, 7).is_none()
+    // A uid that is a prefix of another must not match it.
+    assert passwd_name(pw, 100).is_none()
+    assert passwd_name("", 0).is_none()
+}
+
+test "strips the (deleted) suffix from exe links" {
+    assert strip_deleted("/usr/bin/python3 (deleted)") == "/usr/bin/python3"
+    assert strip_deleted("/usr/bin/python3") == "/usr/bin/python3"
+    assert strip_deleted("") == ""
+}
+
+// ---- file-reading functions against a fake /proc
+
+fn write_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+fn fake_proc() needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_file("/proc/1/comm", "systemd\n")?
+    write_file("/proc/1/status", "Name:\tsystemd\nUid:\t0\t0\t0\t0\n")?
+    write_file("/proc/42/comm", "nginx\n")?
+    write_file("/proc/42/status", "Name:\tnginx\nUid:\t33\t33\t33\t33\n")?
+    write_file("/proc/1000/comm", "python3\n")?
+    write_file("/proc/1000/status", "Name:\tpython3\nUid:\t1000\t1000\t1000\t1000\n")?
+    // Not processes: must be ignored by pids().
+    write_file("/proc/self/comm", "x\n")?
+    write_file("/proc/meminfo", "MemTotal: 1 kB\n")?
+    write_file("/proc/net/tcp", "$TCP_HEADER\n")?
+    write_file("/etc/passwd", "root:x:0:0:root:/root:/bin/sh\nwww-data:x:33:33::/var/www:/usr/sbin/nologin\n")?
+}
+
+test "lists numeric /proc entries as pids, in order" {
+    provide { std.sys.MemFs } {
+        fake_proc()?
+        assert linux_pids() == [1, 42, 1000]
+    }
+}
+
+test "reads names, uids and user names from a fake /proc" {
+    provide { std.sys.MemFs } {
+        fake_proc()?
+        assert linux_name(42) == "nginx"
+        assert linux_uid(42) == .Some(33u32)
+        assert linux_user_name(33) == "www-data"
+        assert linux_name(1) == "systemd"
+        assert linux_user_name(0) == "root"
+        // No passwd entry: falls back to the number.
+        assert linux_uid(1000) == .Some(1000u32)
+        assert linux_user_name(1000) == "1000"
+    }
+}
+
+test "missing processes and files read as empty" {
+    provide { std.sys.MemFs } {
+        assert linux_pids().is_empty()
+        assert linux_name(7) == ""
+        assert linux_uid(7).is_none()
+        assert linux_user_name(5) == "5"
+    }
+}

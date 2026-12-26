@@ -1,0 +1,210 @@
+/// Tests for the shared API: IP formatting and live checks against the
+/// running system. The live tests open a real listening socket and look for
+/// it, so they cover the macOS and Linux backends on whichever OS runs them.
+namespace procnet
+
+// ---- IP formatting
+
+test "formats IPv4" {
+    let b: Vec<u8> = [127, 0, 0, 1]
+    assert format_ipv4(b, 0) == "127.0.0.1"
+    let any: Vec<u8> = [0, 0, 0, 0]
+    assert format_ipv4(any, 0) == "0.0.0.0"
+    let max: Vec<u8> = [255, 255, 255, 255]
+    assert format_ipv4(max, 0) == "255.255.255.255"
+}
+
+test "formats IPv4 at an offset" {
+    let b: Vec<u8> = [9, 9, 192, 168, 1, 20, 9]
+    assert format_ipv4(b, 2) == "192.168.1.20"
+}
+
+test "formats IPv6 like Go's net.IP.String" {
+    let any: Vec<u8> = Vec.filled(16, 0)
+    assert format_ipv6(any, 0) == "::"
+    let lo: Vec<u8> = Vec.filled(16, 0)
+    lo[15] = 1
+    assert format_ipv6(lo, 0) == "::1"
+    let ll: Vec<u8> = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    assert format_ipv6(ll, 0) == "fe80::1"
+    let one: Vec<u8> = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1]
+    assert format_ipv6(one, 0) == "2001:db8:0:1:1:1:1:1"
+    let mapped: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 0, 5]
+    assert format_ipv6(mapped, 0) == "::ffff:10.0.0.5"
+}
+
+test "IPv6 shortens the longest zero run, the first one on a tie" {
+    // 2001:db8:0:0:1:0:0:1 -> the first of two equal runs wins (RFC 5952 4.2.3).
+    let tie: Vec<u8> = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1]
+    assert format_ipv6(tie, 0) == "2001:db8::1:0:0:1"
+    // 2001:0:0:1:0:0:0:1 -> the longer second run wins.
+    let longer: Vec<u8> = [0x20, 0x01, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1]
+    assert format_ipv6(longer, 0) == "2001:0:0:1::1"
+    // Trailing run.
+    let tail: Vec<u8> = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert format_ipv6(tail, 0) == "2001:db8::"
+}
+
+test "IPv6 keeps leading zeros out and hex lowercase" {
+    let b: Vec<u8> = [0x0a, 0xbc, 0x00, 0x0d, 0x0e, 0xf0, 0x12, 0x34, 0x00, 0x01, 0xff, 0xff, 0xab, 0xcd, 0x00, 0x10]
+    assert format_ipv6(b, 0) == "abc:d:ef0:1234:1:ffff:abcd:10"
+}
+
+// ---- IPv6 property: formatting always round-trips
+
+/// Expands a formatted IPv6 address back to its 8 groups (test-only parser).
+fn parse_ipv6_groups(s: str) -> Option<Vec<u64>> {
+    let halves = s.split("::")
+    if halves.len() > 2 {
+        return .None
+    }
+    let head: Vec<u64> = []
+    let tail: Vec<u64> = []
+    for h in 0..halves.len() {
+        if halves[h].is_empty() {
+            continue
+        }
+        for part in halves[h].split(":") {
+            let .Some(v) = hex_value(part) else { return .None }
+            if part.len() > 4 || (part.len() > 1 && part.byte(0) == 48) {
+                return .None
+            }
+            if h == 0 { head.push(v) } else { tail.push(v) }
+        }
+    }
+    let total = head.len() + tail.len()
+    if halves.len() == 1 && total != 8 {
+        return .None
+    }
+    if halves.len() == 2 && total > 6 {
+        return .None
+    }
+    let out = head.clone()
+    while out.len() + tail.len() < 8 {
+        out.push(0)
+    }
+    for v in tail {
+        out.push(v)
+    }
+    .Some(out)
+}
+
+@overflow(wrap)
+fn next_rand(mut state: u64) -> u64 {
+    // xorshift64*
+    state = state ^ (state >> 12)
+    state = state ^ (state << 25)
+    state = state ^ (state >> 27)
+    state * 2685821657736338717
+}
+
+@overflow(wrap)
+fn seed_state(seed: u64) -> u64 {
+    seed * 0x9e3779b97f4a7c15 + 1
+}
+
+test "IPv6 formatting round-trips on random addresses" (seed: u64) {
+    let state = seed_state(seed)
+    for _ in 0..500u64 {
+        let groups: Vec<u64> = []
+        let b: Vec<u8> = []
+        for _g in 0..8u64 {
+            state = next_rand(mut state)
+            // Half the groups are zero so zero runs of every length show up.
+            let v = if (state >> 60) < 8 { 0 } else { (state >> 20) & 0xffff }
+            groups.push(v)
+            b.push((v >> 8).to_u8())
+            b.push((v & 255).to_u8())
+        }
+        // ::ffff:a.b.c.d has its own form; keep it out of this property.
+        if groups[0] == 0 && groups[1] == 0 && groups[2] == 0 && groups[3] == 0 && groups[4] == 0 && groups[5] == 0xffff {
+            continue
+        }
+        let text = format_ipv6(b, 0)
+        let .Some(back) = parse_ipv6_groups(text) else {
+            std.test.fail_msg("unparseable: $text")
+            return
+        }
+        assert back == groups
+        // A lone zero group is never shortened to "::" (RFC 5952 4.2.2).
+        if text.contains("::") {
+            let shown: u64 = 0
+            for part in text.split(":") {
+                if !part.is_empty() {
+                    shown += 1
+                }
+            }
+            assert 8 - shown >= 2
+        }
+    }
+}
+
+// ---- Live checks against the running system
+
+/// Opens a listener on 127.0.0.1 at an unused port; returns the socket and port.
+fn listen_on_free_port() -> (std.os.Fd, u16) needs { std.os.Libc } fails { std.os.Errno } {
+    let port: u16 = 47000
+    loop {
+        let r = try std.os.tcp_listen(0x7f000001, port, 4)
+        match r {
+            .Ok(fd) => return (fd, port),
+            .Err(e) => {
+                if port >= 47200 {
+                    fail e
+                }
+                port += 1
+            },
+        }
+    }
+}
+
+@tag("live")
+test "connections() finds our own listening socket" {
+    provide { std.sys.SystemFs, std.os.Libc, Sys } {
+        let (fd, port) = listen_on_free_port()?
+        let me = std.os.current_pid().to_i32()
+        let found = false
+        for c in connections() {
+            if c.pid == me && c.port == port.to_u32() {
+                assert c.status == "LISTEN"
+                assert c.ip == "127.0.0.1" && !c.ipv6
+                assert c.fd == fd.borrow().raw_fd()
+                found = true
+            }
+        }
+        std.os.close(move fd)?
+        assert found
+    }
+}
+
+@tag("live")
+test "describes the current process" {
+    provide { std.sys.SystemFs, Sys } {
+        let me = std.os.current_pid().to_i32()
+        assert pids().contains(me)
+        assert !name(me).is_empty()
+        assert exe(me).starts_with("/")
+        let .Some(u) = uid(me) else { assert false }
+        assert username(me) == user_name(u)
+        assert !username(me).is_empty()
+    }
+}
+
+@tag("live")
+test "unknown processes come back empty" {
+    provide { std.sys.SystemFs, Sys } {
+        // Above the largest PID either kernel hands out.
+        let ghost: i32 = 2147483000
+        assert name(ghost) == ""
+        assert exe(ghost) == ""
+        assert uid(ghost).is_none()
+        assert username(ghost) == ""
+    }
+}
+
+@tag("live")
+test "root's user name is root" {
+    provide { std.sys.SystemFs, Sys } {
+        assert user_name(0) == "root"
+    }
+}

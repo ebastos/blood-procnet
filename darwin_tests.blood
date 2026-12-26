@@ -1,0 +1,59 @@
+/// Tests for the macOS `socket_fdinfo` decoder. They build buffers by hand,
+/// so they run on any OS.
+namespace procnet
+
+fn tcp_buffer(state: u8) -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(SOCKET_FDINFO_SIZE, 0)
+    b[OFF_KIND] = 2
+    b[OFF_TCP_STATE] = state
+    b
+}
+
+test "decodes a listening IPv4 TCP socket" {
+    let b = tcp_buffer(1)
+    b[OFF_LPORT] = 0x1f
+    b[OFF_LPORT + 1] = 0x90
+    b[OFF_VFLAG] = 1
+    b[OFF_LADDR + 12] = 127
+    b[OFF_LADDR + 15] = 1
+    let .Some(s) = decode_socket(b) else { assert false }
+    assert s.port == 8080 && s.ip == "127.0.0.1" && s.status == "LISTEN" && !s.ipv6
+}
+
+test "decodes an IPv6 TCP socket" {
+    let b = tcp_buffer(4)
+    b[OFF_LPORT] = 0x01
+    b[OFF_LPORT + 1] = 0xbb
+    b[OFF_VFLAG] = INI_IPV6
+    b[OFF_LADDR + 15] = 1
+    let .Some(s) = decode_socket(b) else { assert false }
+    assert s.ipv6 && s.ip == "::1" && s.port == 443 && s.status == "ESTABLISHED"
+}
+
+test "maps every TCP state number" {
+    let want = ["CLOSE", "LISTEN", "SYN_SENT", "SYN_RECV", "ESTABLISHED", "CLOSE_WAIT", "FIN_WAIT1", "CLOSING", "LAST_ACK", "FIN_WAIT2", "TIME_WAIT"]
+    for i in 0..want.len() {
+        let .Some(s) = decode_socket(tcp_buffer(i.to_u8())) else { assert false }
+        assert s.status == want[i]
+    }
+    let .Some(s) = decode_socket(tcp_buffer(99)) else { assert false }
+    assert s.status == "NONE"
+}
+
+test "ignores non-TCP sockets" {
+    let b: Vec<u8> = Vec.filled(SOCKET_FDINFO_SIZE, 0)
+    assert decode_socket(b).is_none()
+    b[OFF_KIND] = 1
+    assert decode_socket(b).is_none()
+}
+
+test "ignores short buffers" {
+    let b: Vec<u8> = Vec.filled(SOCKET_FDINFO_SIZE - 1, 0)
+    assert decode_socket(b).is_none()
+}
+
+test "reads little-endian words" {
+    let b: Vec<u8> = [0x78, 0x56, 0x34, 0x12, 0xf0, 0xde, 0xbc, 0x9a]
+    assert le_u32(b, 0) == 0x12345678
+    assert le_u64(b, 0) == 0x9abcdef012345678
+}

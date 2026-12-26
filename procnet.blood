@@ -149,23 +149,3 @@ pub fn format_ipv6(b: [u8], at: u64) -> str {
     }
     out
 }
-
-test "formats IPv4" {
-    let b: Vec<u8> = [127, 0, 0, 1]
-    assert format_ipv4(b, 0) == "127.0.0.1"
-}
-
-test "formats IPv6 like Go's net.IP.String" {
-    let any: Vec<u8> = Vec.filled(16, 0)
-    assert format_ipv6(any, 0) == "::"
-    let lo: Vec<u8> = Vec.filled(16, 0)
-    lo[15] = 1
-    assert format_ipv6(lo, 0) == "::1"
-    let ll: Vec<u8> = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
-    assert format_ipv6(ll, 0) == "fe80::1"
-    let one: Vec<u8> = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1]
-    assert format_ipv6(one, 0) == "2001:db8:0:1:1:1:1:1"
-    let mapped: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 0, 5]
-    assert format_ipv6(mapped, 0) == "::ffff:10.0.0.5"
-}
-

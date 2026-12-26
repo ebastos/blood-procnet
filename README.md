@@ -66,7 +66,17 @@ Pure decoders, useful for tests or offline data:
 blood test && blood check && blood lint
 ```
 
-The tests are pure and run on either system.
+Tests live next to the code they cover:
+
+- `procnet_tests.blood`: IP formatting, a random round-trip check for IPv6,
+  and live tests (tagged `live`) that open a real listening socket and find it
+  with `connections()`.
+- `darwin_tests.blood`: the macOS `socket_fdinfo` decoder, with hand-built buffers.
+- `linux_tests.blood`: the `/proc` parsers, plus `pids`, names and users read
+  from a fake `/proc` in memory.
+
+Everything runs on both systems. Use `blood test --skip-tag live` to leave out
+the tests that touch the real system.
 
 ## License
 

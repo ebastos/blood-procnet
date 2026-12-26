@@ -217,9 +217,13 @@ fn linux_name(pid: i32) -> str needs { std.sys.Fs } {
 
 /// The full executable path, or "" if unavailable.
 fn linux_exe(pid: i32) -> str needs { Sys } {
-    let p = read_link("/proc/$pid/exe") ?? ""
-    // The kernel appends this when the binary was replaced or removed.
-    if p.ends_with(" (deleted)") { p[0..p.len() - 10].clone() } else { p }
+    strip_deleted(read_link("/proc/$pid/exe") ?? "")
+}
+
+/// Drops the " (deleted)" suffix the kernel adds to `/proc/<pid>/exe` when
+/// the binary was replaced or removed.
+pub fn strip_deleted(path: str) -> str {
+    if path.ends_with(" (deleted)") { path[0..path.len() - 10].clone() } else { path.clone() }
 }
 
 /// The real user ID of the process.
@@ -230,44 +234,4 @@ fn linux_uid(pid: i32) -> Option<u32> needs { std.sys.Fs } {
 /// The login name for `uid` from `/etc/passwd`, or its number when there is no such user.
 fn linux_user_name(uid: u32) -> str needs { std.sys.Fs } {
     passwd_name(read_or_empty("/etc/passwd"), uid) ?? "$uid"
-}
-
-
-test "decodes /proc/net/tcp addresses" {
-    let .Some(a) = decode_proc_addr("0100007F") else { assert false }
-    assert format_ipv4(a, 0) == "127.0.0.1"
-    let .Some(b) = decode_proc_addr("00000000000000000000000001000000") else { assert false }
-    assert format_ipv6(b, 0) == "::1"
-    let .Some(c) = decode_proc_addr("0000000000000000FFFF00000500000A") else { assert false }
-    assert format_ipv6(c, 0) == "::ffff:10.0.0.5"
-    assert decode_proc_addr("XYZ").is_none()
-}
-
-test "parses /proc/net/tcp rows" {
-    let text = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 31337 1 0000000000000000 100 0 0 10 0\n   1: 0100007F:1F90 0100007F:D431 01 00000000:00000000 00:00000000 00000000     0        0 42 1 0000000000000000 20 4 30 10 -1\n"
-    let rows = parse_proc_net(text)
-    assert rows.len() == 2
-    assert rows[0].ip == "127.0.0.1" && rows[0].port == 8080 && rows[0].status == "LISTEN"
-    assert rows[0].uid == 1000 && rows[0].inode == 31337 && !rows[0].ipv6
-    assert rows[1].status == "ESTABLISHED" && rows[1].uid == 0
-}
-
-test "parses /proc/net/tcp6 rows" {
-    let line = "   0: 00000000000000000000000000000000:0016 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1234 1 0000000000000000 100 0 0 10 0"
-    let .Some(e) = parse_proc_net_line(line) else { assert false }
-    assert e.ipv6 && e.ip == "::" && e.port == 22 && e.status == "LISTEN" && e.inode == 1234
-}
-
-test "reads socket link targets" {
-    assert socket_inode("socket:[31337]") == .Some(31337u64)
-    assert socket_inode("pipe:[5]").is_none()
-    assert socket_inode("/dev/null").is_none()
-}
-
-test "reads uid and user names" {
-    assert status_uid("Name:\tbash\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\n") == .Some(1000u32)
-    assert status_uid("Name:\tbash\n").is_none()
-    let pw = "root:x:0:0:root:/root:/bin/bash\neri:x:1000:1000::/home/eri:/bin/bash\n"
-    assert passwd_name(pw, 1000) == .Some("eri")
-    assert passwd_name(pw, 7).is_none()
 }

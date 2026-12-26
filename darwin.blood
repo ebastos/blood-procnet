@@ -166,23 +166,3 @@ fn darwin_user_name(uid: u32) -> str needs { Sys } {
     }
     std.text.from_utf8_slice(strings[start..end]) ?? "$uid"
 }
-
-
-
-test "decodes a listening IPv4 TCP socket" {
-    let b: Vec<u8> = Vec.filled(SOCKET_FDINFO_SIZE, 0)
-    b[OFF_KIND] = 2
-    b[OFF_LPORT] = 0x1f
-    b[OFF_LPORT + 1] = 0x90
-    b[OFF_VFLAG] = 1
-    b[OFF_LADDR + 12] = 127
-    b[OFF_LADDR + 15] = 1
-    b[OFF_TCP_STATE] = 1
-    let .Some(s) = decode_socket(b) else { assert false }
-    assert s.port == 8080 && s.ip == "127.0.0.1" && s.status == "LISTEN" && !s.ipv6
-}
-
-test "ignores non-TCP sockets" {
-    let b: Vec<u8> = Vec.filled(SOCKET_FDINFO_SIZE, 0)
-    assert decode_socket(b).is_none()
-}
