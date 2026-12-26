@@ -7,61 +7,58 @@ directly (libproc on macOS, `/proc` on Linux); no `lsof`, `ps` or `ss`.
 ## Use
 
 ```sh
-blood pkg add github:ebastos/blood-procnet@v0.1.0 --allow-ffi
+blood pkg add github:ebastos/blood-procnet@v0.2.0 --allow-ffi
 ```
-
-```blood
-let listeners = provide { procnet.Darwin } {
-    procnet.tcp_connections().filter { c => c.status == "LISTEN" }
-}
-```
-
-## API
-
-Both platforms return the same `Connection` struct (`pid`, `fd`, `ipv6`, `ip`,
-`port`, `status`), with gopsutil-style status names such as `LISTEN` and
-`ESTABLISHED`. Pick the functions for the platform you build on.
-
-### macOS
-
-- `tcp_connections() -> Vec<Connection>`: TCP sockets with PID, fd, local IP/port and state
-- `pids() -> Vec<i32>`
-- `name(pid)`, `exe(pid)`, `username(pid)`, `uid(pid)`, `user_name(uid)`
-- `format_ipv4`, `format_ipv6` (RFC 5952, matches Go's `net.IP.String`), `decode_socket`
-
-All calls go through the `procnet.Darwin` extern service, which callers `provide`.
-Without root, only the caller's own processes are visible.
-
-### Linux
-
-- `linux_tcp_connections() -> Vec<Connection>`
-- `linux_pids() -> Vec<i32>`
-- `linux_name(pid)`, `linux_exe(pid)`, `linux_username(pid)`, `linux_uid(pid)`, `linux_user_name(uid)`
-- Pure parsers: `parse_proc_net`, `parse_proc_net_line`, `decode_proc_addr`, `socket_inode`, `status_uid`, `passwd_name`
-
-These need `std.sys.Fs` (part of `std.sys.Host`) and, for socket owners and
-`exe`, the `procnet.Linux` extern service, which only wraps libc `readlink`:
 
 ```blood
 let listeners = provide { std.sys.Host } {
-    provide { procnet.Linux } {
-        procnet.linux_tcp_connections().filter { c => c.status == "LISTEN" }
+    provide { procnet.Sys } {
+        procnet.connections().filter { c => c.status == "LISTEN" }
     }
 }
 ```
 
-Sockets come from `/proc/net/tcp` and `/proc/net/tcp6` and are matched to
-processes through the `socket:[inode]` links in `/proc/<pid>/fd`. Names come
-from `/proc/<pid>/comm`, UIDs from `/proc/<pid>/status`, user names from
-`/etc/passwd`. Without root, sockets of other users' processes are skipped.
+The same code builds and runs on both systems. Each function checks
+`std.os.target()`, which the compiler resolves at build time, so a build only
+contains the code and C symbols for its own OS.
+
+## API
+
+All functions need `procnet.Sys` (the package's C calls) and `std.sys.Fs`
+(part of `std.sys.Host`); `exe` needs only `procnet.Sys`.
+
+- `connections() -> Vec<Connection>`: TCP sockets with PID, fd, local IP/port and state
+- `pids() -> Vec<i32>`
+- `name(pid)`, `exe(pid)`, `username(pid)`, `uid(pid)`, `user_name(uid)`
+- `format_ipv4`, `format_ipv6` (RFC 5952, matches Go's `net.IP.String`)
+
+`Connection` has `pid`, `fd`, `ipv6`, `ip`, `port` and `status`, with gopsutil
+status names such as `LISTEN` and `ESTABLISHED`. Without root, only the
+caller's own processes are visible.
+
+Pure decoders, useful for tests or offline data:
+
+- macOS: `decode_socket` (a `socket_fdinfo` buffer)
+- Linux: `parse_proc_net`, `parse_proc_net_line`, `decode_proc_addr`,
+  `socket_inode`, `status_uid`, `passwd_name`
+
+## How it works
+
+- macOS (`darwin.blood`): `proc_listallpids`, `proc_pidinfo` and
+  `proc_pidfdinfo` from libproc. Struct offsets come from the SDK headers.
+- Linux (`linux.blood`): sockets from `/proc/net/tcp` and `/proc/net/tcp6`,
+  matched to processes through the `socket:[inode]` links in `/proc/<pid>/fd`.
+  Names come from `/proc/<pid>/comm`, UIDs from `/proc/<pid>/status` and user
+  names from `/etc/passwd`. Only `readlink` goes through C.
+- `procnet.Sys` tags every C function with `@target(os = ...)`, so a Linux
+  build never links a libproc symbol.
 
 ## Status
 
-- macOS: arm64 and x86_64. Struct offsets come from the SDK headers.
-- Linux: tested on Debian arm64; x86_64 should work the same (no struct offsets
-  involved). LDAP/NSS-only users show as their UID.
-- There is no single cross-platform entry point yet; callers choose the macOS
-  or `linux_` functions.
+- macOS: arm64 and x86_64.
+- Linux: tested on Debian arm64; x86_64 uses no struct offsets and should
+  behave the same. Users that exist only in LDAP or other NSS sources show as
+  their UID.
 
 ## Test
 
@@ -69,7 +66,7 @@ from `/proc/<pid>/comm`, UIDs from `/proc/<pid>/status`, user names from
 blood test && blood check && blood lint
 ```
 
-The tests are pure and run on either platform.
+The tests are pure and run on either system.
 
 ## License
 

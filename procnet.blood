@@ -1,49 +1,34 @@
-/// Process and TCP socket introspection for macOS, read straight from the
-/// kernel through libproc (`<libproc.h>`, `<sys/proc_info.h>`). The Linux
-/// backend lives in `linux.blood`; shared types and IP formatting live here.
+/// Process and TCP socket introspection for macOS and Linux, in the spirit of
+/// Go's gopsutil `net` and `process` packages. Reads the kernel directly:
+/// libproc on macOS (`darwin.blood`), `/proc` on Linux (`linux.blood`).
 ///
-/// Struct offsets below were taken from the macOS SDK with `offsetof` on arm64
-/// and x86_64 (both LP64, same layout).
+/// Each public function picks its backend with `std.os.target()`, which the
+/// compiler folds, so a build only contains code for its own OS.
 namespace procnet
 
-/// libproc calls used by this package.
-pub extern service Darwin {
+/// The C functions this package calls. Each is tagged with the OS it exists
+/// on, so a Linux build never links a libproc symbol.
+pub extern service Sys {
+    @target(os = "macos")
     fn list_all_pids(@ptr mut buf: [u8], size: i32) -> i32 = "proc_listallpids"
+    @target(os = "macos")
     fn pid_info(pid: i32, flavor: i32, arg: u64, @ptr mut buf: [u8], size: i32) -> i32 = "proc_pidinfo"
+    @target(os = "macos")
     fn pid_fd_info(pid: i32, fd: i32, flavor: i32, @ptr mut buf: [u8], size: i32) -> i32 = "proc_pidfdinfo"
-    fn name(pid: i32, @ptr mut buf: [u8], size: u32) -> i32 = "proc_name"
-    fn path(pid: i32, @ptr mut buf: [u8], size: u32) -> i32 = "proc_pidpath"
+    @target(os = "macos")
+    fn proc_name(pid: i32, @ptr mut buf: [u8], size: u32) -> i32 = "proc_name"
+    @target(os = "macos")
+    fn proc_path(pid: i32, @ptr mut buf: [u8], size: u32) -> i32 = "proc_pidpath"
+    @target(os = "macos")
     fn getpwuid_r(uid: u32, @ptr mut pw: [u8], @ptr mut strings: [u8], size: u64, @ptr mut result: [u8]) -> i32 = "getpwuid_r"
     // memmove returns its destination, which is how we learn a buffer's address.
+    @target(os = "macos")
     fn address_of(@ptr mut dst: [u8], @ptr src: [u8], n: u64) -> std.ffi.Ptr<u8> = "memmove"
+    @target(os = "linux")
+    fn readlink(@ptr path: [u8], @ptr mut buf: [u8], size: u64) -> i64 = "readlink"
 }
 
-const PROC_PIDLISTFDS: i32 = 1
-const PROC_PIDT_SHORTBSDINFO: i32 = 13
-const PROC_PIDFDSOCKETINFO: i32 = 3
-const PROX_FDTYPE_SOCKET: u32 = 2
-const SOCKINFO_TCP: u32 = 2
-const PROC_FDINFO_SIZE: u64 = 8
-const SOCKET_FDINFO_SIZE: u64 = 792
-const BSDSHORTINFO_SIZE: u64 = 64
 const MAXPATHLEN: u64 = 4096
-
-// Offsets inside `struct socket_fdinfo`.
-const OFF_KIND: u64 = 256
-const OFF_LPORT: u64 = 268
-const OFF_VFLAG: u64 = 288
-const OFF_LADDR: u64 = 312
-const OFF_TCP_STATE: u64 = 344
-const INI_IPV6: u8 = 2
-
-// Offset of `pbsi_uid` in `struct proc_bsdshortinfo`.
-const OFF_UID: u64 = 36
-
-// sizeof(struct passwd); pw_name is its first field.
-const PASSWD_SIZE: u64 = 72
-
-/// TCP states indexed by `TSI_S_*`, named like gopsutil's `ConnectionStat.Status`.
-const TCP_STATES: [str; 11] = ["CLOSE", "LISTEN", "SYN_SENT", "SYN_RECV", "ESTABLISHED", "CLOSE_WAIT", "FIN_WAIT1", "CLOSING", "LAST_ACK", "FIN_WAIT2", "TIME_WAIT"]
 
 /// One TCP socket owned by a process (gopsutil `ConnectionStat`, local side only).
 pub struct Connection {
@@ -55,12 +40,41 @@ pub struct Connection {
     pub status: str,
 }
 
-/// The local address and state decoded from a `socket_fdinfo` buffer.
-pub struct SocketInfo {
-    pub ipv6: bool,
-    pub ip: str,
-    pub port: u32,
-    pub status: str,
+/// All TCP sockets the caller may inspect (gopsutil `net.Connections("tcp")`).
+/// Without root, sockets of other users' processes are skipped.
+pub fn connections() -> Vec<Connection> needs { Sys, std.sys.Fs } {
+    if std.os.target() is .MacOs { darwin_tcp_connections() } else { linux_tcp_connections() }
+}
+
+/// Every PID on the system, in ascending order on Linux.
+pub fn pids() -> Vec<i32> needs { Sys, std.sys.Fs } {
+    if std.os.target() is .MacOs { darwin_pids() } else { linux_pids() }
+}
+
+/// The process name, or "" if unavailable.
+pub fn name(pid: i32) -> str needs { Sys, std.sys.Fs } {
+    if std.os.target() is .MacOs { darwin_name(pid) } else { linux_name(pid) }
+}
+
+/// The full executable path, or "" if unavailable.
+pub fn exe(pid: i32) -> str needs { Sys } {
+    if std.os.target() is .MacOs { darwin_exe(pid) } else { linux_exe(pid) }
+}
+
+/// The real user ID of the process.
+pub fn uid(pid: i32) -> Option<u32> needs { Sys, std.sys.Fs } {
+    if std.os.target() is .MacOs { darwin_uid(pid) } else { linux_uid(pid) }
+}
+
+/// The login name for `uid`, or its number when there is no such user.
+pub fn user_name(uid: u32) -> str needs { Sys, std.sys.Fs } {
+    if std.os.target() is .MacOs { darwin_user_name(uid) } else { linux_user_name(uid) }
+}
+
+/// The login name owning the process, or "" if unavailable.
+pub fn username(pid: i32) -> str needs { Sys, std.sys.Fs } {
+    let .Some(u) = uid(pid) else { return "" }
+    user_name(u)
 }
 
 pub fn le_u64(b: [u8], at: u64) -> u64 {
@@ -136,142 +150,6 @@ pub fn format_ipv6(b: [u8], at: u64) -> str {
     out
 }
 
-/// Decodes a `socket_fdinfo` buffer; `.None` for anything that isn't TCP.
-pub fn decode_socket(b: [u8]) -> Option<SocketInfo> {
-    if b.len() < SOCKET_FDINFO_SIZE || le_u32(b, OFF_KIND) != SOCKINFO_TCP {
-        return .None
-    }
-    // insi_lport holds the port in network byte order in its low 16 bits.
-    let port = (b[OFF_LPORT].to_u32() << 8) | b[OFF_LPORT + 1].to_u32()
-    let ipv6 = (b[OFF_VFLAG] & INI_IPV6) != 0
-    let ip = if ipv6 { format_ipv6(b, OFF_LADDR) } else { format_ipv4(b, OFF_LADDR + 12) }
-    let state = le_u32(b, OFF_TCP_STATE).to_u64()
-    let status = if state < TCP_STATES.len() { TCP_STATES[state].clone() } else { "NONE" }
-    .Some(SocketInfo { ipv6: ipv6, ip: ip, port: port, status: status })
-}
-
-/// Every PID on the system.
-pub fn pids() -> Vec<i32> needs { Darwin } {
-    // A full buffer may mean truncation, so grow until the answer fits.
-    let cap: u64 = 4096
-    loop {
-        let buf: Vec<u8> = Vec.filled(cap * 4, 0)
-        let size = buf.len().to_i32()
-        let n = std.num.max(Darwin.list_all_pids(mut buf, size), 0).to_u64()
-        if n < cap {
-            let out: Vec<i32> = []
-            for i in 0..n {
-                let pid = le_u32(buf, i * 4).to_i32()
-                if pid > 0 {
-                    out.push(pid)
-                }
-            }
-            return out
-        }
-        cap *= 2
-    }
-}
-
-fn socket_fds(pid: i32) -> Vec<i32> needs { Darwin } {
-    let cap: u64 = 256
-    loop {
-        let buf: Vec<u8> = Vec.filled(cap * PROC_FDINFO_SIZE, 0)
-        let size = buf.len().to_i32()
-        let got = std.num.max(Darwin.pid_info(pid, PROC_PIDLISTFDS, 0, mut buf, size), 0).to_u64()
-        let n = got / PROC_FDINFO_SIZE
-        if n < cap {
-            let out: Vec<i32> = []
-            for i in 0..n {
-                if le_u32(buf, i * PROC_FDINFO_SIZE + 4) == PROX_FDTYPE_SOCKET {
-                    out.push(le_u32(buf, i * PROC_FDINFO_SIZE).to_i32())
-                }
-            }
-            return out
-        }
-        cap *= 2
-    }
-}
-
-/// All TCP sockets the caller may inspect (gopsutil `net.Connections("tcp")`).
-/// Processes owned by other users are skipped unless running as root.
-pub fn tcp_connections() -> Vec<Connection> needs { Darwin } {
-    let out: Vec<Connection> = []
-    let buf: Vec<u8> = Vec.filled(SOCKET_FDINFO_SIZE, 0)
-    for pid in pids() {
-        for fd in socket_fds(pid) {
-            let got = Darwin.pid_fd_info(pid, fd, PROC_PIDFDSOCKETINFO, mut buf, SOCKET_FDINFO_SIZE.to_i32())
-            if got.to_u64() < SOCKET_FDINFO_SIZE {
-                continue
-            }
-            let .Some(s) = decode_socket(buf) else { continue }
-            out.push(Connection { pid: pid, fd: fd, ipv6: s.ipv6, ip: s.ip, port: s.port, status: s.status })
-        }
-    }
-    out
-}
-
-fn text_of(b: [u8], n: i32) -> str {
-    if n <= 0 {
-        return ""
-    }
-    std.text.from_utf8_slice(b[0..n.to_u64()]) ?? ""
-}
-
-/// The process name, or "" if unavailable.
-pub fn name(pid: i32) -> str needs { Darwin } {
-    let buf: Vec<u8> = Vec.filled(256, 0)
-    let n = Darwin.name(pid, mut buf, 256)
-    text_of(buf, n)
-}
-
-/// The full executable path, or "" if unavailable.
-pub fn exe(pid: i32) -> str needs { Darwin } {
-    let buf: Vec<u8> = Vec.filled(MAXPATHLEN, 0)
-    let n = Darwin.path(pid, mut buf, MAXPATHLEN.to_u32())
-    text_of(buf, n)
-}
-
-/// The real user ID of the process.
-pub fn uid(pid: i32) -> Option<u32> needs { Darwin } {
-    let buf: Vec<u8> = Vec.filled(BSDSHORTINFO_SIZE, 0)
-    let got = Darwin.pid_info(pid, PROC_PIDT_SHORTBSDINFO, 0, mut buf, BSDSHORTINFO_SIZE.to_i32())
-    if got.to_u64() < BSDSHORTINFO_SIZE {
-        return .None
-    }
-    .Some(le_u32(buf, OFF_UID))
-}
-
-/// The login name for `uid`, or its number when there is no such user.
-pub fn user_name(uid: u32) -> str needs { Darwin } {
-    let pw: Vec<u8> = Vec.filled(PASSWD_SIZE, 0)
-    let strings: Vec<u8> = Vec.filled(4096, 0)
-    let result: Vec<u8> = Vec.filled(8, 0)
-    let size = strings.len()
-    let rc = Darwin.getpwuid_r(uid, mut pw, mut strings, size, mut result)
-    if rc != 0 || le_u64(result, 0) == 0 {
-        return "$uid"
-    }
-    // pw_name points into `strings`; turn the pointer into an offset.
-    let none: Vec<u8> = [0]
-    let base = Darwin.address_of(mut strings, none, 0).raw()
-    let at = le_u64(pw, 0)
-    if at < base || at >= base + strings.len() {
-        return "$uid"
-    }
-    let start = at - base
-    let end = start
-    while end < strings.len() && strings[end] != 0 {
-        end += 1
-    }
-    std.text.from_utf8_slice(strings[start..end]) ?? "$uid"
-}
-
-/// The login name owning the process, or "" if unavailable.
-pub fn username(pid: i32) -> str needs { Darwin } {
-    let .Some(u) = uid(pid) else { return "" }
-    user_name(u)
-}
-
 test "formats IPv4" {
     let b: Vec<u8> = [127, 0, 0, 1]
     assert format_ipv4(b, 0) == "127.0.0.1"
@@ -291,20 +169,3 @@ test "formats IPv6 like Go's net.IP.String" {
     assert format_ipv6(mapped, 0) == "::ffff:10.0.0.5"
 }
 
-test "decodes a listening IPv4 TCP socket" {
-    let b: Vec<u8> = Vec.filled(SOCKET_FDINFO_SIZE, 0)
-    b[OFF_KIND] = 2
-    b[OFF_LPORT] = 0x1f
-    b[OFF_LPORT + 1] = 0x90
-    b[OFF_VFLAG] = 1
-    b[OFF_LADDR + 12] = 127
-    b[OFF_LADDR + 15] = 1
-    b[OFF_TCP_STATE] = 1
-    let .Some(s) = decode_socket(b) else { assert false }
-    assert s.port == 8080 && s.ip == "127.0.0.1" && s.status == "LISTEN" && !s.ipv6
-}
-
-test "ignores non-TCP sockets" {
-    let b: Vec<u8> = Vec.filled(SOCKET_FDINFO_SIZE, 0)
-    assert decode_socket(b).is_none()
-}

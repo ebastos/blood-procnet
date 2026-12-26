@@ -1,15 +1,10 @@
-/// Process and TCP socket introspection for Linux, read from `/proc`.
+/// Linux backend: `/proc`.
 ///
 /// Sockets come from `/proc/net/tcp` and `/proc/net/tcp6`; each socket inode is
 /// matched to its owner by following the `/proc/<pid>/fd/*` links, the same way
 /// gopsutil does it. Only `readlink` goes through C; everything else is plain
-/// file reads through `std.sys.Fs`.
+/// file reads through `std.sys.Fs`. Callers use the public API in `procnet.blood`.
 namespace procnet
-
-/// libc calls used by the Linux backend.
-pub extern service Linux {
-    fn readlink(@ptr path: [u8], @ptr mut buf: [u8], size: u64) -> i64 = "readlink"
-}
 
 /// TCP states indexed by the kernel's `TCP_*` numbers (1 = ESTABLISHED).
 const LINUX_TCP_STATES: [str; 13] = ["NONE", "ESTABLISHED", "SYN_SENT", "SYN_RECV", "FIN_WAIT1", "FIN_WAIT2", "TIME_WAIT", "CLOSE", "CLOSE_WAIT", "LAST_ACK", "LISTEN", "CLOSING", "NEW_SYN_RECV"]
@@ -137,11 +132,11 @@ pub fn passwd_name(text: str, uid: u32) -> Option<str> {
     .None
 }
 
-fn read_link(path: str) -> Option<str> needs { Linux } {
+fn read_link(path: str) -> Option<str> needs { Sys } {
     let p = std.bytes.of_str(path)
     p.push(0)
     let buf: Vec<u8> = Vec.filled(MAXPATHLEN, 0)
-    let n = Linux.readlink(p, mut buf, MAXPATHLEN)
+    let n = Sys.readlink(p, mut buf, MAXPATHLEN)
     if n <= 0 {
         return .None
     }
@@ -167,7 +162,7 @@ fn is_digits(s: str) -> bool {
 }
 
 /// Every PID on the system (numeric entries of `/proc`).
-pub fn linux_pids() -> Vec<i32> needs { std.sys.Fs } {
+fn linux_pids() -> Vec<i32> needs { std.sys.Fs } {
     let out: Vec<i32> = []
     let entries = std.sys.Fs.list("/proc") ?? []
     for e in entries {
@@ -185,7 +180,7 @@ pub fn linux_pids() -> Vec<i32> needs { std.sys.Fs } {
 /// All TCP sockets the caller may inspect (gopsutil `net.Connections("tcp")`).
 /// Sockets whose owning process can't be read (other users, without root)
 /// are skipped, matching the macOS backend.
-pub fn linux_tcp_connections() -> Vec<Connection> needs { Linux, std.sys.Fs } {
+fn linux_tcp_connections() -> Vec<Connection> needs { Sys, std.sys.Fs } {
     let by_inode: Map<u64, ProcNetEntry> = Map.new()
     for file in ["/proc/net/tcp", "/proc/net/tcp6"] {
         for e in parse_proc_net(read_or_empty(file)) {
@@ -216,32 +211,27 @@ pub fn linux_tcp_connections() -> Vec<Connection> needs { Linux, std.sys.Fs } {
 }
 
 /// The process name from `/proc/<pid>/comm`, or "" if unavailable.
-pub fn linux_name(pid: i32) -> str needs { std.sys.Fs } {
+fn linux_name(pid: i32) -> str needs { std.sys.Fs } {
     read_or_empty("/proc/$pid/comm").trim()
 }
 
 /// The full executable path, or "" if unavailable.
-pub fn linux_exe(pid: i32) -> str needs { Linux } {
+fn linux_exe(pid: i32) -> str needs { Sys } {
     let p = read_link("/proc/$pid/exe") ?? ""
     // The kernel appends this when the binary was replaced or removed.
     if p.ends_with(" (deleted)") { p[0..p.len() - 10].clone() } else { p }
 }
 
 /// The real user ID of the process.
-pub fn linux_uid(pid: i32) -> Option<u32> needs { std.sys.Fs } {
+fn linux_uid(pid: i32) -> Option<u32> needs { std.sys.Fs } {
     status_uid(read_or_empty("/proc/$pid/status"))
 }
 
 /// The login name for `uid` from `/etc/passwd`, or its number when there is no such user.
-pub fn linux_user_name(uid: u32) -> str needs { std.sys.Fs } {
+fn linux_user_name(uid: u32) -> str needs { std.sys.Fs } {
     passwd_name(read_or_empty("/etc/passwd"), uid) ?? "$uid"
 }
 
-/// The login name owning the process, or "" if unavailable.
-pub fn linux_username(pid: i32) -> str needs { std.sys.Fs } {
-    let .Some(u) = linux_uid(pid) else { return "" }
-    linux_user_name(u)
-}
 
 test "decodes /proc/net/tcp addresses" {
     let .Some(a) = decode_proc_addr("0100007F") else { assert false }
