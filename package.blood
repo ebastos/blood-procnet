@@ -3,7 +3,7 @@
 Package {
     name: "procnet"
     version: "0.2.0"
-    caps: []
+    caps: [.Fs]
     test_caps: [.Fs, .Net]
     ffi: Ffi {
         symbols: ["proc_listallpids", "proc_pidinfo", "proc_pidfdinfo", "proc_name", "proc_pidpath", "getpwuid_r", "memmove", "readlink"]
