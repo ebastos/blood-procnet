@@ -1,0 +1,283 @@
+/// Process and TCP socket introspection for Linux, read from `/proc`.
+///
+/// Sockets come from `/proc/net/tcp` and `/proc/net/tcp6`; each socket inode is
+/// matched to its owner by following the `/proc/<pid>/fd/*` links, the same way
+/// gopsutil does it. Only `readlink` goes through C; everything else is plain
+/// file reads through `std.sys.Fs`.
+namespace procnet
+
+/// libc calls used by the Linux backend.
+pub extern service Linux {
+    fn readlink(@ptr path: [u8], @ptr mut buf: [u8], size: u64) -> i64 = "readlink"
+}
+
+/// TCP states indexed by the kernel's `TCP_*` numbers (1 = ESTABLISHED).
+const LINUX_TCP_STATES: [str; 13] = ["NONE", "ESTABLISHED", "SYN_SENT", "SYN_RECV", "FIN_WAIT1", "FIN_WAIT2", "TIME_WAIT", "CLOSE", "CLOSE_WAIT", "LAST_ACK", "LISTEN", "CLOSING", "NEW_SYN_RECV"]
+
+/// One row of `/proc/net/tcp{,6}`: the local side, state and socket inode.
+pub struct ProcNetEntry {
+    pub ipv6: bool,
+    pub ip: str,
+    pub port: u32,
+    pub status: str,
+    pub uid: u32,
+    pub inode: u64,
+}
+
+fn hex_value(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 16 {
+        return .None
+    }
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let d = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { return .None }
+        v = (v << 4) | d.to_u64()
+    }
+    .Some(v)
+}
+
+/// Decodes the hex address in `/proc/net/tcp*`: 32-bit words, each in host
+/// (little-endian) byte order. Returns 4 or 16 bytes in network order.
+pub fn decode_proc_addr(hex: str) -> Option<Vec<u8>> {
+    if hex.len() != 8 && hex.len() != 32 {
+        return .None
+    }
+    let out: Vec<u8> = []
+    let w: u64 = 0
+    while w < hex.len() {
+        let .Some(word) = hex_value(hex[w..w + 8].clone()) else { return .None }
+        for k in [0u64, 8, 16, 24] {
+            out.push(((word >> k) & 255).to_u8())
+        }
+        w += 8
+    }
+    .Some(out)
+}
+
+fn fields(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in line.replace("\t", " ").split(" ") {
+        let t = f.trim()
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    out
+}
+
+/// Parses one data row of `/proc/net/tcp` or `/proc/net/tcp6`; `.None` for the
+/// header or anything malformed.
+pub fn parse_proc_net_line(line: str) -> Option<ProcNetEntry> {
+    let f = fields(line)
+    if f.len() < 10 {
+        return .None
+    }
+    let local = f[1].split(":")
+    if local.len() != 2 {
+        return .None
+    }
+    let .Some(addr) = decode_proc_addr(local[0]) else { return .None }
+    let .Some(port) = hex_value(local[1]) else { return .None }
+    let .Some(state) = hex_value(f[3]) else { return .None }
+    let uid = std.num.parse_u64(f[7]) ?? std.u64.MAX
+    let inode = std.num.parse_u64(f[9]) ?? 0
+    if uid == std.u64.MAX {
+        return .None
+    }
+    let ipv6 = addr.len() == 16
+    let ip = if ipv6 { format_ipv6(addr, 0) } else { format_ipv4(addr, 0) }
+    let status = if state < LINUX_TCP_STATES.len() { LINUX_TCP_STATES[state].clone() } else { "NONE" }
+    .Some(ProcNetEntry { ipv6: ipv6, ip: ip, port: port.to_u32(), status: status, uid: uid.to_u32(), inode: inode })
+}
+
+/// Parses a whole `/proc/net/tcp{,6}` file.
+pub fn parse_proc_net(text: str) -> Vec<ProcNetEntry> {
+    let out: Vec<ProcNetEntry> = []
+    for line in text.lines() {
+        let .Some(e) = parse_proc_net_line(line) else { continue }
+        out.push(e)
+    }
+    out
+}
+
+/// The inode in a `socket:[12345]` link target, if it is one.
+pub fn socket_inode(target: str) -> Option<u64> {
+    if !target.starts_with("socket:[") || !target.ends_with("]") {
+        return .None
+    }
+    let n = std.num.parse_u64(target[8..target.len() - 1].clone()) ?? std.u64.MAX
+    if n == std.u64.MAX { .None } else { .Some(n) }
+}
+
+/// The `Uid:` real UID from `/proc/<pid>/status` text.
+pub fn status_uid(text: str) -> Option<u32> {
+    for line in text.lines() {
+        if line.starts_with("Uid:") {
+            let f = fields(line[4..line.len()].clone())
+            if f.len() == 0 {
+                return .None
+            }
+            let u = std.num.parse_u64(f[0]) ?? std.u64.MAX
+            return if u > std.u32.MAX.to_u64() { .None } else { .Some(u.to_u32()) }
+        }
+    }
+    .None
+}
+
+/// The login name for `uid` in `/etc/passwd` text.
+pub fn passwd_name(text: str, uid: u32) -> Option<str> {
+    let want = "$uid"
+    for line in text.lines() {
+        let f = line.split(":")
+        if f.len() >= 3 && f[2] == want {
+            return .Some(f[0].clone())
+        }
+    }
+    .None
+}
+
+fn read_link(path: str) -> Option<str> needs { Linux } {
+    let p = std.bytes.of_str(path)
+    p.push(0)
+    let buf: Vec<u8> = Vec.filled(MAXPATHLEN, 0)
+    let n = Linux.readlink(p, mut buf, MAXPATHLEN)
+    if n <= 0 {
+        return .None
+    }
+    let s = std.text.from_utf8_slice(buf[0..n.to_u64()]) ?? ""
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+fn read_or_empty(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+fn is_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 48 || c > 57 {
+            return false
+        }
+    }
+    true
+}
+
+/// Every PID on the system (numeric entries of `/proc`).
+pub fn linux_pids() -> Vec<i32> needs { std.sys.Fs } {
+    let out: Vec<i32> = []
+    let entries = std.sys.Fs.list("/proc") ?? []
+    for e in entries {
+        if is_digits(e.name) {
+            let pid = std.num.parse_u64(e.name) ?? 0
+            if pid > 0 {
+                out.push(pid.to_i32())
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// All TCP sockets the caller may inspect (gopsutil `net.Connections("tcp")`).
+/// Sockets whose owning process can't be read (other users, without root)
+/// are skipped, matching the macOS backend.
+pub fn linux_tcp_connections() -> Vec<Connection> needs { Linux, std.sys.Fs } {
+    let by_inode: Map<u64, ProcNetEntry> = Map.new()
+    for file in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        for e in parse_proc_net(read_or_empty(file)) {
+            if e.inode != 0 {
+                by_inode.insert(e.inode, e.clone())
+            }
+        }
+    }
+    let out: Vec<Connection> = []
+    if by_inode.len() == 0 {
+        return out
+    }
+    for pid in linux_pids() {
+        let dir = "/proc/$pid/fd"
+        let fds = std.sys.Fs.list(dir) ?? []
+        for e in fds {
+            if !is_digits(e.name) {
+                continue
+            }
+            let .Some(target) = read_link("$dir/${e.name}") else { continue }
+            let .Some(inode) = socket_inode(target) else { continue }
+            let .Some(s) = by_inode.lookup(inode) else { continue }
+            let fd = (std.num.parse_u64(e.name) ?? 0).to_i32()
+            out.push(Connection { pid: pid, fd: fd, ipv6: s.ipv6, ip: s.ip, port: s.port, status: s.status })
+        }
+    }
+    out
+}
+
+/// The process name from `/proc/<pid>/comm`, or "" if unavailable.
+pub fn linux_name(pid: i32) -> str needs { std.sys.Fs } {
+    read_or_empty("/proc/$pid/comm").trim()
+}
+
+/// The full executable path, or "" if unavailable.
+pub fn linux_exe(pid: i32) -> str needs { Linux } {
+    let p = read_link("/proc/$pid/exe") ?? ""
+    // The kernel appends this when the binary was replaced or removed.
+    if p.ends_with(" (deleted)") { p[0..p.len() - 10].clone() } else { p }
+}
+
+/// The real user ID of the process.
+pub fn linux_uid(pid: i32) -> Option<u32> needs { std.sys.Fs } {
+    status_uid(read_or_empty("/proc/$pid/status"))
+}
+
+/// The login name for `uid` from `/etc/passwd`, or its number when there is no such user.
+pub fn linux_user_name(uid: u32) -> str needs { std.sys.Fs } {
+    passwd_name(read_or_empty("/etc/passwd"), uid) ?? "$uid"
+}
+
+/// The login name owning the process, or "" if unavailable.
+pub fn linux_username(pid: i32) -> str needs { std.sys.Fs } {
+    let .Some(u) = linux_uid(pid) else { return "" }
+    linux_user_name(u)
+}
+
+test "decodes /proc/net/tcp addresses" {
+    let .Some(a) = decode_proc_addr("0100007F") else { assert false }
+    assert format_ipv4(a, 0) == "127.0.0.1"
+    let .Some(b) = decode_proc_addr("00000000000000000000000001000000") else { assert false }
+    assert format_ipv6(b, 0) == "::1"
+    let .Some(c) = decode_proc_addr("0000000000000000FFFF00000500000A") else { assert false }
+    assert format_ipv6(c, 0) == "::ffff:10.0.0.5"
+    assert decode_proc_addr("XYZ").is_none()
+}
+
+test "parses /proc/net/tcp rows" {
+    let text = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 31337 1 0000000000000000 100 0 0 10 0\n   1: 0100007F:1F90 0100007F:D431 01 00000000:00000000 00:00000000 00000000     0        0 42 1 0000000000000000 20 4 30 10 -1\n"
+    let rows = parse_proc_net(text)
+    assert rows.len() == 2
+    assert rows[0].ip == "127.0.0.1" && rows[0].port == 8080 && rows[0].status == "LISTEN"
+    assert rows[0].uid == 1000 && rows[0].inode == 31337 && !rows[0].ipv6
+    assert rows[1].status == "ESTABLISHED" && rows[1].uid == 0
+}
+
+test "parses /proc/net/tcp6 rows" {
+    let line = "   0: 00000000000000000000000000000000:0016 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1234 1 0000000000000000 100 0 0 10 0"
+    let .Some(e) = parse_proc_net_line(line) else { assert false }
+    assert e.ipv6 && e.ip == "::" && e.port == 22 && e.status == "LISTEN" && e.inode == 1234
+}
+
+test "reads socket link targets" {
+    assert socket_inode("socket:[31337]") == .Some(31337u64)
+    assert socket_inode("pipe:[5]").is_none()
+    assert socket_inode("/dev/null").is_none()
+}
+
+test "reads uid and user names" {
+    assert status_uid("Name:\tbash\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\n") == .Some(1000u32)
+    assert status_uid("Name:\tbash\n").is_none()
+    let pw = "root:x:0:0:root:/root:/bin/bash\neri:x:1000:1000::/home/eri:/bin/bash\n"
+    assert passwd_name(pw, 1000) == .Some("eri")
+    assert passwd_name(pw, 7).is_none()
+}
