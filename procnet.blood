@@ -1,5 +1,6 @@
 /// Process and TCP socket introspection for macOS, read straight from the
-/// kernel through libproc (`<libproc.h>`, `<sys/proc_info.h>`).
+/// kernel through libproc (`<libproc.h>`, `<sys/proc_info.h>`). The Linux
+/// backend lives in `linux.blood`; shared types and IP formatting live here.
 ///
 /// Struct offsets below were taken from the macOS SDK with `offsetof` on arm64
 /// and x86_64 (both LP64, same layout).

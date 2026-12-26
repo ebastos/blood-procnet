@@ -18,6 +18,12 @@ let listeners = provide { procnet.Darwin } {
 
 ## API
 
+Both platforms return the same `Connection` struct (`pid`, `fd`, `ipv6`, `ip`,
+`port`, `status`), with gopsutil-style status names such as `LISTEN` and
+`ESTABLISHED`. Pick the functions for the platform you build on.
+
+### macOS
+
 - `tcp_connections() -> Vec<Connection>`: TCP sockets with PID, fd, local IP/port and state
 - `pids() -> Vec<i32>`
 - `name(pid)`, `exe(pid)`, `username(pid)`, `uid(pid)`, `user_name(uid)`
@@ -28,10 +34,13 @@ Without root, only the caller's own processes are visible.
 
 ### Linux
 
-The same API with a `linux_` prefix: `linux_tcp_connections()`, `linux_pids()`,
-`linux_name(pid)`, `linux_exe(pid)`, `linux_username(pid)`, `linux_uid(pid)`,
-`linux_user_name(uid)`. They need `std.sys.Fs` and, for socket owners and `exe`,
-the `procnet.Linux` service (just libc `readlink`):
+- `linux_tcp_connections() -> Vec<Connection>`
+- `linux_pids() -> Vec<i32>`
+- `linux_name(pid)`, `linux_exe(pid)`, `linux_username(pid)`, `linux_uid(pid)`, `linux_user_name(uid)`
+- Pure parsers: `parse_proc_net`, `parse_proc_net_line`, `decode_proc_addr`, `socket_inode`, `status_uid`, `passwd_name`
+
+These need `std.sys.Fs` (part of `std.sys.Host`) and, for socket owners and
+`exe`, the `procnet.Linux` extern service, which only wraps libc `readlink`:
 
 ```blood
 let listeners = provide { std.sys.Host } {
@@ -42,20 +51,25 @@ let listeners = provide { std.sys.Host } {
 ```
 
 Sockets come from `/proc/net/tcp` and `/proc/net/tcp6` and are matched to
-processes through `/proc/<pid>/fd`. Parsers (`parse_proc_net`, `decode_proc_addr`,
-`socket_inode`, `status_uid`, `passwd_name`) are public and pure.
+processes through the `socket:[inode]` links in `/proc/<pid>/fd`. Names come
+from `/proc/<pid>/comm`, UIDs from `/proc/<pid>/status`, user names from
+`/etc/passwd`. Without root, sockets of other users' processes are skipped.
 
 ## Status
 
-macOS (arm64 and x86_64) and Linux (arm64 and x86_64). macOS struct offsets
-come from the SDK headers. User names on Linux come from `/etc/passwd`, so
-LDAP/NSS-only users show as their UID.
+- macOS: arm64 and x86_64. Struct offsets come from the SDK headers.
+- Linux: tested on Debian arm64; x86_64 should work the same (no struct offsets
+  involved). LDAP/NSS-only users show as their UID.
+- There is no single cross-platform entry point yet; callers choose the macOS
+  or `linux_` functions.
 
 ## Test
 
 ```sh
 blood test && blood check && blood lint
 ```
+
+The tests are pure and run on either platform.
 
 ## License
 
