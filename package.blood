@@ -1,0 +1,10 @@
+/// procnet: process and TCP socket introspection for macOS through libproc,
+/// in the spirit of Go's gopsutil `net` and `process` packages.
+Package {
+    name: "procnet"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi {
+        symbols: ["proc_listallpids", "proc_pidinfo", "proc_pidfdinfo", "proc_name", "proc_pidpath", "getpwuid_r", "memmove"]
+    }
+}
