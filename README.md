@@ -7,7 +7,7 @@ directly through libproc; no `lsof` or `ps`.
 ## Use
 
 ```sh
-blood pkg add github:OWNER/blood-procnet@v0.1.0 --allow-ffi
+blood pkg add github:ebastos/blood-procnet@v0.1.0 --allow-ffi
 ```
 
 ```blood
