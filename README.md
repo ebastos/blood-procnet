@@ -7,7 +7,7 @@ directly (libproc on macOS, `/proc` on Linux); no `lsof`, `ps` or `ss`.
 ## Use
 
 ```sh
-blood pkg add github:ebastos/blood-procnet@v0.2.0 --allow-ffi
+blood pkg add github:ebastos/blood-procnet@v0.2.1 --name=procnet --caps=Fs --allow-ffi
 ```
 
 ```blood

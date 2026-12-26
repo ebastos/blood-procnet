@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.1
+
+### Fixed
+
+- The package can now be used as a dependency. `caps: []` in `package.blood`
+  blocked file access (`std.sys.Fs`) even when the user granted it; it is now
+  `caps: [.Fs]`.
+- The README install command now names the package (`--name=procnet`, since
+  the repository name `blood-procnet` isn't a valid package name) and grants
+  `.Fs`:
+
+  ```sh
+  blood pkg add github:ebastos/blood-procnet@v0.2.1 --name=procnet --caps=Fs --allow-ffi
+  ```
+
+- Removed the `CLAUDE.md` symlink, which made `blood check` fail.
+
 ## 0.2.0
 
 Linux support, with one API for both systems.
