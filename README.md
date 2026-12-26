@@ -40,7 +40,7 @@ Pure decoders, useful for tests or offline data:
 
 - macOS: `decode_socket` (a `socket_fdinfo` buffer)
 - Linux: `parse_proc_net`, `parse_proc_net_line`, `decode_proc_addr`,
-  `socket_inode`, `status_uid`, `passwd_name`
+  `socket_inode`, `status_uid`, `passwd_name`, `strip_deleted`
 
 ## How it works
 
@@ -77,6 +77,10 @@ Tests live next to the code they cover:
 
 Everything runs on both systems. Use `blood test --skip-tag live` to leave out
 the tests that touch the real system.
+
+## Changes
+
+See [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
